@@ -36,8 +36,8 @@ void main() {
 
 function createGaussianBlurSource(sampleCount) {
   if (sampleCount <= 5) {
-    return `vec3 gaussianBlur(vec2 topPixel, float spacing) {
-  vec3 color = sceneSample(topPixel) * 0.28;
+    return `vec3 gaussianBlur(vec2 topPixel, float spacing, vec3 center) {
+  vec3 color = center * 0.28;
   color += sceneSample(topPixel + vec2(spacing, 0.0)) * 0.18;
   color += sceneSample(topPixel - vec2(spacing, 0.0)) * 0.18;
   color += sceneSample(topPixel + vec2(0.0, spacing)) * 0.18;
@@ -46,10 +46,9 @@ function createGaussianBlurSource(sampleCount) {
 }`;
   }
 
-  // Keep the reference desktop kernel byte-for-byte equivalent to the
-  // original nine-sample implementation.
-  return `vec3 gaussianBlur(vec2 topPixel, float spacing) {
-  vec3 color = sceneSample(topPixel) * 0.204164;
+  // The desktop kernel uses the original nine tap positions and weights.
+  return `vec3 gaussianBlur(vec2 topPixel, float spacing, vec3 center) {
+  vec3 color = center * 0.204164;
   color += sceneSample(topPixel + vec2(spacing, 0.0)) * 0.180174;
   color += sceneSample(topPixel - vec2(spacing, 0.0)) * 0.180174;
   color += sceneSample(topPixel + vec2(spacing * 2.0, 0.0)) * 0.123832;
@@ -86,12 +85,15 @@ uniform sampler2D uTextMask;
 uniform bool uHasTextMask;
 uniform sampler2D uPrevious;
 uniform vec2 uResolution;
+uniform vec2 uSceneWindow;
 uniform vec4 uNavRect;
 uniform vec4 uCapsuleRect;
 uniform vec4 uPreviousCapsuleRect;
 uniform float uCapsuleVisible;
 uniform float uCapsuleOnly;
 uniform float uFrame;
+uniform int uFrameCount;
+uniform bool uByteHistory;
 uniform float uReset;
 uniform vec2 uMouse;
 
@@ -127,7 +129,7 @@ float hash12(vec2 value) {
 vec2 topPixelToUv(vec2 pixel) {
   return vec2(
     clamp(pixel.x / uResolution.x, 0.0, 1.0),
-    clamp(1.0 - pixel.y / uResolution.y, 0.0, 1.0)
+    1.0 - (uSceneWindow.x + clamp(pixel.y, 0.5, uResolution.y - 0.5)) / uSceneWindow.y
   );
 }
 
@@ -242,14 +244,29 @@ vec3 sampleTransmission(
   return transmitted;
 }
 
-vec4 liquidGlass(vec2 pixel, vec4 rect, float distanceToEdge, int pathCount) {
+vec4 accumulate(vec4 current, vec4 previous, float frame) {
+  if (frame == 0.0) return current;
+  float limit = uCapsuleOnly > 0.5
+    ? CAPSULE_MAX_ACCUMULATION - 1.0
+    : ${glslFloat(REFERENCE_RENDERING.maxAccumulation - 1)};
+  float n = min(frame, limit);
+  return mix(current, previous, n / (n + 1.0));
+}
+
+// Match the intermediate ping-pong attachment before the next logical sample.
+vec4 storedHistory(vec4 color) {
+  if (uByteHistory) return roundEven(clamp(color, 0.0, 1.0) * 255.0) / 255.0;
+  return vec4(unpackHalf2x16(packHalf2x16(color.rg)), unpackHalf2x16(packHalf2x16(color.ba)));
+}
+
+vec4 liquidGlass(vec2 pixel, vec4 rect, float distanceToEdge, int pathCount, vec4 previous) {
   float antialiasWidth = max(1.0, fwidth(distanceToEdge));
   float coverage = 1.0 - smoothstep(
     -antialiasWidth,
     antialiasWidth,
     distanceToEdge
   );
-  if (coverage <= 0.0) return vec4(0.0);
+  if (coverage <= 0.0) return accumulate(vec4(0.0), previous, uFrame);
 
   float depth = max(0.0, -distanceToEdge);
   float edgeBand = max(5.0, rect.w * uEdgeBandRatio);
@@ -294,19 +311,6 @@ vec4 liquidGlass(vec2 pixel, vec4 rect, float distanceToEdge, int pathCount) {
   );
   vec3 reflected = vec3(0.52, 0.58, 0.68) * (0.24 + topLight * 0.72);
 
-  vec3 traced = vec3(0.0);
-  for (int sampleIndex = 0; sampleIndex < PATHS; ++sampleIndex) {
-    if (sampleIndex >= pathCount) break;
-    float seed = hash12(
-      pixel + vec2(float(sampleIndex) * 17.13, uFrame * 0.754 + 3.7)
-    );
-    vec3 transmitted = bendsLight
-      ? sampleTransmission(pixel, optics, seed, dispersion, pixelMask)
-      : directTransmission;
-    traced += mix(transmitted, reflected, step(seed, fresnel * 0.34));
-  }
-  traced /= float(pathCount);
-
   float refractionBand = max(5.0, rect.w * uRefractionVisibleRatio);
   float blurWeight = smoothstep(
     max(0.0, refractionBand - uBlendFeather),
@@ -317,7 +321,7 @@ vec4 liquidGlass(vec2 pixel, vec4 rect, float distanceToEdge, int pathCount) {
   // Following the refracted anchor before returning to the original pixel is
   // what removes the visible seam between refraction and frosting.
   float frostMix = blurWeight * uFrostedStrength * uFrostedAttenuation;
-  vec3 layered = traced;
+  vec3 frosted = vec3(0.0);
   if (frostMix != 0.0) {
     vec2 blurAnchor = pixel;
     if (bendsLight && blurWeight != 1.0) {
@@ -325,18 +329,39 @@ vec4 liquidGlass(vec2 pixel, vec4 rect, float distanceToEdge, int pathCount) {
       vec2 refractedAnchor = refractedPosition(pixel, optics, surfaceNormal, ${glslFloat(REFERENCE_OPTICS.refractiveIndices.green)});
       blurAnchor = mix(refractedAnchor, pixel, blurWeight);
     }
-    layered = mix(traced, gaussianBlur(blurAnchor, uBlurSpacing), frostMix);
+    vec3 center = bendsLight ? sceneSample(blurAnchor) : directTransmission;
+    frosted = gaussianBlur(blurAnchor, uBlurSpacing, center);
   }
 
   vec2 localUv = (pixel - rect.xy) / rect.zw;
-  layered = mix(layered, uTintColor, uTintMix);
-  layered += vec3(${glslVec(REFERENCE_OPTICS.frostTintColor)}) * blurWeight * uFrostedStrength;
+  vec3 frostTint = vec3(${glslVec(REFERENCE_OPTICS.frostTintColor)}) * blurWeight * uFrostedStrength;
 
   float diagonalA = smoothstep(${glslFloat(REFERENCE_OPTICS.highlightAWidth)}, 0.0, abs(localUv.x + localUv.y - ${glslFloat(REFERENCE_OPTICS.highlightACenter)}));
   float diagonalB = smoothstep(${glslFloat(REFERENCE_OPTICS.highlightBWidth)}, 0.0, abs(localUv.x + localUv.y - ${glslFloat(REFERENCE_OPTICS.highlightBCenter)}));
   float highlight = (diagonalA + diagonalB) * edgeFactor * uHighlightStrength;
-  layered += vec3(highlight);
-  return vec4(max(layered, vec3(0.0)), coverage);
+  for (int stepIndex = 0; stepIndex < 2; ++stepIndex) {
+    float frame = uFrame + float(stepIndex);
+    vec3 traced = vec3(0.0);
+    for (int sampleIndex = 0; sampleIndex < PATHS; ++sampleIndex) {
+      if (sampleIndex >= pathCount) break;
+      float seed = hash12(
+        pixel + vec2(float(sampleIndex) * 17.13, frame * 0.754 + 3.7)
+      );
+      vec3 transmitted = bendsLight
+        ? sampleTransmission(pixel, optics, seed, dispersion, pixelMask)
+        : directTransmission;
+      traced += mix(transmitted, reflected, step(seed, fresnel * 0.34));
+    }
+    traced /= float(pathCount);
+    vec3 layered = mix(traced, frosted, frostMix);
+    layered = mix(layered, uTintColor, uTintMix);
+    layered += frostTint;
+    layered += vec3(highlight);
+    previous = accumulate(vec4(max(layered, vec3(0.0)), coverage), previous, frame);
+    if (stepIndex + 1 >= uFrameCount) break;
+    previous = storedHistory(previous);
+  }
+  return previous;
 }
 
 void main() {
@@ -365,26 +390,15 @@ void main() {
     return;
   }
 
-  vec4 current = vec4(0.0);
+  vec4 previous = uReset > 0.5 ? vec4(0.0) : texture(uPrevious, vUv);
   if (insideCapsule) {
-    current = liquidGlass(topPixel, uCapsuleRect, capsuleDistance, CAPSULE_PATHS);
+    outColor = liquidGlass(topPixel, uCapsuleRect, capsuleDistance, CAPSULE_PATHS, previous);
   } else {
     float navDistance = rectDistance(topPixel, uNavRect);
-    if (navDistance <= 1.5) {
-      current = liquidGlass(topPixel, uNavRect, navDistance, PATHS);
-    }
+    outColor = navDistance <= 1.5
+      ? liquidGlass(topPixel, uNavRect, navDistance, PATHS, previous)
+      : accumulate(vec4(0.0), previous, uFrame);
   }
-  if (uReset > 0.5) {
-    outColor = current;
-    return;
-  }
-
-  float accumulationLimit = uCapsuleOnly > 0.5
-    ? CAPSULE_MAX_ACCUMULATION - 1.0
-    : ${glslFloat(REFERENCE_RENDERING.maxAccumulation - 1)};
-  float accumulation = min(uFrame, accumulationLimit);
-  float historyWeight = accumulation / (accumulation + 1.0);
-  outColor = mix(current, texture(uPrevious, vUv), historyWeight);
 }
 `;
 }

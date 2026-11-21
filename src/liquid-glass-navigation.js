@@ -75,17 +75,21 @@ function createSourceTexture(gl, pixel = [17, 17, 23, 255]) {
     gl.UNSIGNED_BYTE,
     new Uint8Array(pixel),
   );
-  return texture;
+  return { texture, width: 1, height: 1 };
 }
 
-function uploadSourceTexture(gl, texture, image, size) {
-  gl.bindTexture(gl.TEXTURE_2D, texture);
-  if (image.width === size.width && image.height === size.height) {
+function createSourcePair(gl) {
+  return { scene: createSourceTexture(gl), mask: createSourceTexture(gl, [0, 0, 0, 255]) };
+}
+
+function uploadSourceTexture(gl, target, image) {
+  gl.bindTexture(gl.TEXTURE_2D, target.texture);
+  if (image.width === target.width && image.height === target.height) {
     gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, gl.RGBA, gl.UNSIGNED_BYTE, image);
   } else {
     gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, image);
-    size.width = image.width;
-    size.height = image.height;
+    target.width = image.width;
+    target.height = image.height;
   }
 }
 
@@ -95,12 +99,15 @@ const TRACE_UNIFORM_NAMES = [
   "uHasTextMask",
   "uPrevious",
   "uResolution",
+  "uSceneWindow",
   "uNavRect",
   "uCapsuleRect",
   "uPreviousCapsuleRect",
   "uCapsuleVisible",
   "uCapsuleOnly",
   "uFrame",
+  "uFrameCount",
+  "uByteHistory",
   "uReset",
   "uMouse",
   "uReverseDisplacement",
@@ -175,18 +182,23 @@ export class LiquidGlassNavigation {
     this.capsuleOnlyUpdate = false;
     this.lastTraceBounds = null;
     this.animationFrame = 0;
-    this.captureFrame = 0;
+    this.sceneDirty = false;
+    this.scrollPending = false;
+    this.sourceTop = 0;
+    this.limitScrollCapture = this.options.mobileProfile
+      ? options.mobilePerformance?.captureMinIntervalMs != null
+      : options.captureMinIntervalMs != null;
     this.captureTimer = 0;
-    this.lastCaptureTime = 0;
+    this.lastCaptureTime = -Infinity;
     this.lastFrameMs = 0;
+    this.lastDrawTime = -Infinity;
     this.lastStatsTime = 0;
     this.targetFormat = null;
     this.targetType = null;
     this.observers = [];
     this.activeTouchPointerId = null;
     this.pendingPointerPoint = null;
-    this.sceneTextureSize = { width: 1, height: 1 };
-    this.maskTextureSize = { width: 1, height: 1 };
+    this.sources = [];
     this.hasTextMask = false;
     this.readabilityCanvas = document.createElement("canvas");
     this.readabilityCanvas.width = 7;
@@ -202,6 +214,7 @@ export class LiquidGlassNavigation {
       this.capture = new DomSceneCapture({
         sceneRoot: this.sceneRoot,
         glassCanvas: this.canvas,
+        readForContrast: this.options.autoLabelContrast,
         background: this.options.captureBackground,
         allowCrossOriginImages: this.options.allowCrossOriginImages,
         ignoredElements: this.options.captureNavigationContent
@@ -226,6 +239,7 @@ export class LiquidGlassNavigation {
     });
     if (!gl) throw new Error("WebGL2 is not available in this browser.");
     this.gl = gl;
+    this.maxTextureSize = gl.getParameter(gl.MAX_TEXTURE_SIZE);
 
     this.traceProgram = createProgram(
       gl,
@@ -259,8 +273,8 @@ export class LiquidGlassNavigation {
     gl.enableVertexAttribArray(0);
     gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
 
-    this.sceneTexture = createSourceTexture(gl);
-    this.maskTexture = createSourceTexture(gl, [0, 0, 0, 255]);
+    this.source = createSourcePair(gl);
+    this.sources.push(this.source);
     const supportsFloatTargets = Boolean(
       gl.getExtension("EXT_color_buffer_float") &&
       gl.getExtension("OES_texture_float_linear"),
@@ -308,7 +322,7 @@ export class LiquidGlassNavigation {
     window.addEventListener("pointerup", this.handlePointerEnd);
     window.addEventListener("pointercancel", this.handlePointerEnd);
     this.navElement.addEventListener("click", this.handleNavigationClick);
-    window.addEventListener("scroll", this.refreshScene, { passive: true });
+    window.addEventListener("scroll", this.handleScroll, { capture: true, passive: true });
     window.addEventListener("resize", this.resize, { passive: true });
     document.addEventListener("load", this.handleResourceLoad, true);
 
@@ -330,7 +344,8 @@ export class LiquidGlassNavigation {
             element !== this.canvas &&
             !this.navElement.contains(element) &&
             !element.closest("[data-liquid-glass-canvas]") &&
-            !element.closest("[data-liquid-glass-ignore]"),
+            (mutation.attributeName === "data-liquid-glass-ignore" ||
+              !element.closest("[data-liquid-glass-ignore]")),
           );
         });
         if (relevant) this.refreshScene();
@@ -340,11 +355,12 @@ export class LiquidGlassNavigation {
         subtree: true,
         characterData: true,
         attributes: true,
-        attributeFilter: ["class", "hidden", "src", "style"],
+        attributeFilter: ["class", "hidden", "src", "srcset", "sizes", "style", "width", "height", "data-liquid-glass-ignore"],
       });
       this.observers.push(observer);
     }
 
+    document.fonts?.addEventListener("loadingdone", this.refreshScene);
     if (document.fonts?.ready) {
       document.fonts.ready.then(() => {
         if (!this.disposed) this.refreshScene();
@@ -359,9 +375,10 @@ export class LiquidGlassNavigation {
     window.removeEventListener("pointerup", this.handlePointerEnd);
     window.removeEventListener("pointercancel", this.handlePointerEnd);
     this.navElement.removeEventListener("click", this.handleNavigationClick);
-    window.removeEventListener("scroll", this.refreshScene);
+    window.removeEventListener("scroll", this.handleScroll, true);
     window.removeEventListener("resize", this.resize);
     document.removeEventListener("load", this.handleResourceLoad, true);
+    document.fonts?.removeEventListener("loadingdone", this.refreshScene);
     this.observers.forEach((observer) => observer.disconnect());
     this.observers.length = 0;
   }
@@ -516,10 +533,17 @@ export class LiquidGlassNavigation {
     if (changed) {
       this.canvas.width = width;
       this.canvas.height = height;
-      this.capture.resize(cssWidth, cssHeight, this.pixelRatio);
+      this.capture.resize(cssWidth, cssHeight, this.pixelRatio, this.maxTextureSize);
+      if (this.sources.length > 1) {
+        const spare = this.sources.pop();
+        this.gl.deleteTexture(spare.scene.texture);
+        this.gl.deleteTexture(spare.mask.texture);
+        this.source = this.sources[0];
+      }
       this.allocateTargets(width, height);
     }
     this.updateRects();
+    if (changed) this.lastCaptureTime = -Infinity;
     this.refreshScene();
   };
 
@@ -610,100 +634,101 @@ export class LiquidGlassNavigation {
   }
 
   refreshScene = () => {
-    if (
-      !this.supported ||
-      this.disposed ||
-      this.captureFrame ||
-      this.captureTimer
-    ) return;
-    this.captureFrame = requestAnimationFrame((timestamp) => {
-      this.captureFrame = 0;
-      const delay = Math.max(
-        0,
-        this.options.captureMinIntervalMs - (timestamp - this.lastCaptureTime),
-      );
-      if (delay > 0) {
-        this.captureTimer = window.setTimeout(() => {
-          this.captureTimer = 0;
-          this.refreshScene();
-        }, delay);
-        return;
-      }
-      this.lastCaptureTime = timestamp;
-      this.captureSceneNow();
-    });
+    if (!this.supported || this.disposed) return;
+    this.sceneDirty = true;
+    if (!this.captureTimer) this.scheduleDraw();
   };
 
-  captureSceneNow() {
-    if (!this.canvas.width || !this.canvas.height) return;
-    const gl = this.gl;
-    const viewport = this.canvas.getBoundingClientRect();
-    const { sceneCanvas, maskCanvas, hasText } = this.capture.capture(
-      viewport,
-      this.pixelRatio,
-    );
-    this.updateNavigationContrast(sceneCanvas, viewport);
+  handleScroll = () => {
+    this.scrollPending = true;
+    this.scheduleDraw();
+  };
 
-    try {
-      gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, true);
-      uploadSourceTexture(gl, this.sceneTexture, sceneCanvas, this.sceneTextureSize);
-      if (hasText) {
-        uploadSourceTexture(gl, this.maskTexture, maskCanvas, this.maskTextureSize);
+  updateScene() {
+    if (!this.sceneDirty && !this.scrollPending) return;
+    const delay = this.options.captureMinIntervalMs - (performance.now() - this.lastCaptureTime);
+    const allowRaster = delay <= 0 || (this.scrollPending && !this.limitScrollCapture);
+    if (allowRaster || this.scrollPending) {
+      const captured = this.captureSceneNow(!this.sceneDirty, allowRaster);
+      this.scrollPending = false;
+      if (captured) {
+        this.sceneDirty = false;
+        clearTimeout(this.captureTimer);
+        this.captureTimer = 0;
+        return;
       }
-      this.hasTextMask = hasText;
-    } catch (error) {
-      this.options.onError?.(error);
-      console.error("[web-liquid-glass] Scene texture upload failed.", error);
-      return;
-    } finally {
-      gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
     }
+    if (!this.captureTimer) {
+      this.captureTimer = window.setTimeout(() => {
+        this.captureTimer = 0;
+        this.refreshScene();
+      }, Math.max(0, delay));
+    }
+  }
+
+  captureSceneNow(scrollOnly, allowRaster) {
+    const viewport = this.canvas.getBoundingClientRect();
+    const shot = this.capture.capture(viewport, this.pixelRatio, scrollOnly, allowRaster);
+    if (!shot) return false;
+    const { index, sceneCanvas, maskCanvas } = shot.surface;
+    const source = this.sources[index] ??= createSourcePair(this.gl);
+    if (!shot.upload && source === this.source && this.sourceTop === shot.sourceTop) {
+      this.updateNavigationContrast(sceneCanvas, viewport);
+      return true;
+    }
+
+    if (shot.upload) {
+      const gl = this.gl;
+      try {
+        gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, true);
+        uploadSourceTexture(gl, source.scene, sceneCanvas);
+        if (shot.hasText) uploadSourceTexture(gl, source.mask, maskCanvas);
+      } catch (error) {
+        this.capture.invalidate();
+        this.options.onError?.(error);
+        console.error("[web-liquid-glass] Scene texture upload failed.", error);
+        return true;
+      } finally {
+        gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
+      }
+      this.lastCaptureTime = performance.now();
+    }
+    this.source = source;
+    this.sourceTop = shot.sourceTop;
+    this.hasTextMask = shot.hasText;
+    this.updateNavigationContrast(sceneCanvas, viewport);
     this.resetAccumulation();
+    return true;
   }
 
   updateNavigationContrast(sceneCanvas, viewport) {
     if (!this.options.autoLabelContrast || !this.readabilityContext) return;
-    const labels = Array.from(
-      this.navElement.querySelectorAll(this.options.labelSelector),
-      (label) => ({ label, rect: label.getBoundingClientRect() }),
-    );
+    const samples = [];
+    for (const label of this.navElement.querySelectorAll(this.options.labelSelector)) {
+      const rect = label.getBoundingClientRect();
+      const x = Math.max(0, (rect.left - viewport.left) * this.pixelRatio);
+      const y = Math.max(0, (rect.top - viewport.top) * this.pixelRatio);
+      const w = Math.min(this.canvas.width - x, rect.width * this.pixelRatio);
+      const h = Math.min(this.canvas.height - y, rect.height * this.pixelRatio);
+      if (w > 0 && h > 0) samples.push({ label, x, y: this.sourceTop + y, w, h });
+    }
+    if (!samples.length) return;
+
     const context = this.readabilityContext;
-
-    labels.forEach(({ label, rect }) => {
-      const sourceX = Math.max(0, (rect.left - viewport.left) * this.pixelRatio);
-      const sourceY = Math.max(0, (rect.top - viewport.top) * this.pixelRatio);
-      const sourceWidth = Math.min(
-        sceneCanvas.width - sourceX,
-        rect.width * this.pixelRatio,
-      );
-      const sourceHeight = Math.min(
-        sceneCanvas.height - sourceY,
-        rect.height * this.pixelRatio,
-      );
-      if (sourceWidth <= 0 || sourceHeight <= 0) return;
-
-      context.clearRect(0, 0, 7, 3);
-      context.drawImage(
-        sceneCanvas,
-        sourceX,
-        sourceY,
-        sourceWidth,
-        sourceHeight,
-        0,
-        0,
-        7,
-        3,
-      );
-      const pixels = context.getImageData(0, 0, 7, 3).data;
+    const height = samples.length * 3;
+    if (this.readabilityCanvas.height !== height) this.readabilityCanvas.height = height;
+    context.clearRect(0, 0, 7, height);
+    samples.forEach(({ x, y, w, h }, i) => {
+      context.drawImage(sceneCanvas, x, y, w, h, 0, i * 3, 7, 3);
+    });
+    const pixels = context.getImageData(0, 0, 7, height).data;
+    samples.forEach(({ label }, i) => {
       let luminance = 0;
-      for (let index = 0; index < pixels.length; index += 4) {
-        luminance += relativeLuminance(
-          pixels[index],
-          pixels[index + 1],
-          pixels[index + 2],
-        );
+      const end = (i + 1) * 21 * 4;
+      for (let j = i * 21 * 4; j < end; j += 4) {
+        luminance += relativeLuminance(pixels[j], pixels[j + 1], pixels[j + 2]);
       }
-      luminance /= pixels.length / 4;
+      luminance /= 21;
       const tone = chooseReadableTextTone(luminance);
       const luminanceValue = luminance.toFixed(4);
       if (label.dataset.liquidGlassTone !== tone) label.dataset.liquidGlassTone = tone;
@@ -713,17 +738,17 @@ export class LiquidGlassNavigation {
     });
   }
 
-  applyUniforms() {
+  applyUniforms(frameCount) {
     const gl = this.gl;
     const uniforms = this.traceUniforms;
     const material = this.options.material;
 
     gl.useProgram(this.traceProgram);
     gl.activeTexture(gl.TEXTURE0);
-    gl.bindTexture(gl.TEXTURE_2D, this.sceneTexture);
+    gl.bindTexture(gl.TEXTURE_2D, this.source.scene.texture);
     gl.uniform1i(uniforms.uScene, 0);
     gl.activeTexture(gl.TEXTURE1);
-    gl.bindTexture(gl.TEXTURE_2D, this.maskTexture);
+    gl.bindTexture(gl.TEXTURE_2D, this.source.mask.texture);
     gl.uniform1i(uniforms.uTextMask, 1);
     gl.uniform1i(uniforms.uHasTextMask, this.hasTextMask ? 1 : 0);
     gl.activeTexture(gl.TEXTURE2);
@@ -731,6 +756,7 @@ export class LiquidGlassNavigation {
     gl.uniform1i(uniforms.uPrevious, 2);
 
     gl.uniform2f(uniforms.uResolution, this.canvas.width, this.canvas.height);
+    gl.uniform2f(uniforms.uSceneWindow, this.sourceTop, this.source.scene.height);
     gl.uniform4fv(uniforms.uNavRect, this.navRect);
     gl.uniform4fv(uniforms.uCapsuleRect, this.capsuleRect);
     gl.uniform4fv(uniforms.uPreviousCapsuleRect, this.previousCapsuleRect ?? HIDDEN_CAPSULE_RECT);
@@ -740,6 +766,8 @@ export class LiquidGlassNavigation {
       ? this.capsuleAccumulatedFrames
       : this.accumulatedFrames;
     gl.uniform1f(uniforms.uFrame, activeFrame);
+    gl.uniform1i(uniforms.uFrameCount, frameCount);
+    gl.uniform1i(uniforms.uByteHistory, this.targetFormat === gl.RGBA8);
     gl.uniform1f(uniforms.uReset, activeFrame === 0 ? 1 : 0);
     gl.uniform2f(uniforms.uMouse, this.pointerX, this.pointerY);
 
@@ -771,6 +799,7 @@ export class LiquidGlassNavigation {
       this.animationFrame = 0;
       return;
     }
+    this.updateScene();
     if (this.pendingPointerPoint) {
       const { x, y } = this.pendingPointerPoint;
       const bounds = this.pointerElement.getBoundingClientRect();
@@ -814,7 +843,13 @@ export class LiquidGlassNavigation {
       gl.enable(gl.SCISSOR_TEST);
       gl.scissor(left, bottom, right - left, top - bottom);
     }
-    this.applyUniforms();
+    // Keep moving frames immediate. Share work in a stationary pair only
+    // while callbacks are arriving within one and a half 60 Hz intervals.
+    const canPair = timestamp - this.lastDrawTime <= 25 && !this.capsuleOnlyUpdate && !currentCapsule;
+    const frameCount = canPair && this.accumulatedFrames > 0
+      ? Math.min(2, Math.ceil(this.options.maxAccumulation - this.accumulatedFrames))
+      : 1;
+    this.applyUniforms(frameCount);
     gl.drawArrays(gl.TRIANGLES, 0, 3);
     if (traceBounds) gl.disable(gl.SCISSOR_TEST);
 
@@ -836,9 +871,10 @@ export class LiquidGlassNavigation {
     } else {
       this.accumulatedFrames = Math.min(
         this.options.maxAccumulation,
-        this.accumulatedFrames + 1,
+        this.accumulatedFrames + frameCount,
       );
     }
+    this.lastDrawTime = timestamp;
     this.lastFrameMs = performance.now() - started;
 
     const needsMoreFrames = this.capsuleOnlyUpdate
@@ -902,8 +938,8 @@ export class LiquidGlassNavigation {
     this.running = false;
     this.detachEvents();
     cancelAnimationFrame(this.animationFrame);
-    cancelAnimationFrame(this.captureFrame);
     clearTimeout(this.captureTimer);
+    this.capture?.dispose();
     if (!this.gl) return;
 
     const gl = this.gl;
@@ -911,8 +947,11 @@ export class LiquidGlassNavigation {
       gl.deleteTexture(texture);
       gl.deleteFramebuffer(framebuffer);
     });
-    if (this.sceneTexture) gl.deleteTexture(this.sceneTexture);
-    if (this.maskTexture) gl.deleteTexture(this.maskTexture);
+    for (const { scene, mask } of this.sources) {
+      gl.deleteTexture(scene.texture);
+      gl.deleteTexture(mask.texture);
+    }
+    this.sources.length = 0;
     if (this.vertexBuffer) gl.deleteBuffer(this.vertexBuffer);
     if (this.vertexArray) gl.deleteVertexArray(this.vertexArray);
     if (this.traceProgram) gl.deleteProgram(this.traceProgram);
