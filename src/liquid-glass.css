@@ -1,6 +1,7 @@
 .liquid-glass-nav {
   position: relative;
   isolation: isolate;
+  touch-action: pan-y pinch-zoom;
   background: transparent;
   border: 0;
   box-shadow: none;

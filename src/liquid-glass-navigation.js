@@ -78,9 +78,21 @@ function createSourceTexture(gl, pixel = [17, 17, 23, 255]) {
   return texture;
 }
 
+function uploadSourceTexture(gl, texture, image, size) {
+  gl.bindTexture(gl.TEXTURE_2D, texture);
+  if (image.width === size.width && image.height === size.height) {
+    gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, gl.RGBA, gl.UNSIGNED_BYTE, image);
+  } else {
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, image);
+    size.width = image.width;
+    size.height = image.height;
+  }
+}
+
 const TRACE_UNIFORM_NAMES = [
   "uScene",
   "uTextMask",
+  "uHasTextMask",
   "uPrevious",
   "uResolution",
   "uNavRect",
@@ -107,6 +119,17 @@ const TRACE_UNIFORM_NAMES = [
 ];
 
 const HIDDEN_CAPSULE_RECT = Object.freeze([-10000, -10000, 1, 1]);
+
+function capsuleTraceBounds(rect, previous, width, height) {
+  const [x, y, w, h] = rect;
+  const [previousX, previousY, previousW, previousH] = previous;
+  // Include the shader's antialiased edge, then convert to GL's bottom-left origin.
+  const left = clamp(Math.floor(Math.min(x, previousX) - 2), 0, width);
+  const right = clamp(Math.ceil(Math.max(x + w, previousX + previousW) + 2), 0, width);
+  const top = clamp(Math.floor(Math.min(y, previousY) - 2), 0, height);
+  const bottom = clamp(Math.ceil(Math.max(y + h, previousY + previousH) + 2), 0, height);
+  return [left, height - bottom, right, height - top];
+}
 
 /**
  * Reusable WebGL2 liquid-glass navigation renderer.
@@ -146,9 +169,11 @@ export class LiquidGlassNavigation {
     this.capsuleVisible = false;
     this.navRect = [0, 0, 1, 1];
     this.capsuleRect = [0, 0, 1, 1];
-    this.previousCapsuleRect = [...HIDDEN_CAPSULE_RECT];
+    this.previousCapsuleRect = null;
+    this.renderedCapsuleRect = null;
     this.capsuleAccumulatedFrames = 0;
     this.capsuleOnlyUpdate = false;
+    this.lastTraceBounds = null;
     this.animationFrame = 0;
     this.captureFrame = 0;
     this.captureTimer = 0;
@@ -159,8 +184,10 @@ export class LiquidGlassNavigation {
     this.targetType = null;
     this.observers = [];
     this.activeTouchPointerId = null;
-    this.pendingTouchPoint = null;
-    this.touchMoveFrame = 0;
+    this.pendingPointerPoint = null;
+    this.sceneTextureSize = { width: 1, height: 1 };
+    this.maskTextureSize = { width: 1, height: 1 };
+    this.hasTextMask = false;
     this.readabilityCanvas = document.createElement("canvas");
     this.readabilityCanvas.width = 7;
     this.readabilityCanvas.height = 3;
@@ -346,53 +373,25 @@ export class LiquidGlassNavigation {
       event.pointerType === "mouse"
     ) return;
     this.activeTouchPointerId = event.pointerId;
-    this.pointerElement.setPointerCapture?.(event.pointerId);
-    const bounds = this.pointerElement.getBoundingClientRect();
-    this.setPointer(
-      (event.clientX - bounds.left) / Math.max(1, bounds.width),
-      (event.clientY - bounds.top) / Math.max(1, bounds.height),
-    );
+    // Capture on the pressed element so a tap still activates its button or link.
+    event.target?.setPointerCapture?.(event.pointerId);
+    this.handlePointerMove(event);
   };
 
   handlePointerMove = (event) => {
     if (this.options.mobileProfile && event.pointerType !== "mouse") {
       if (event.pointerId !== this.activeTouchPointerId) return;
-      this.pendingTouchPoint = { x: event.clientX, y: event.clientY };
-      if (!this.touchMoveFrame) {
-        this.touchMoveFrame = requestAnimationFrame(() => {
-          this.touchMoveFrame = 0;
-          const point = this.pendingTouchPoint;
-          this.pendingTouchPoint = null;
-          if (!point || this.activeTouchPointerId === null) return;
-          const bounds = this.pointerElement.getBoundingClientRect();
-          this.setPointer(
-            (point.x - bounds.left) / Math.max(1, bounds.width),
-            (point.y - bounds.top) / Math.max(1, bounds.height),
-          );
-        });
-      }
-      return;
-    }
-    if (!this.options.capsuleOnTouch && event.pointerType !== "mouse") {
+    } else if (!this.options.capsuleOnTouch && event.pointerType !== "mouse") {
       this.hideCapsule();
       return;
     }
-    const bounds = this.pointerElement.getBoundingClientRect();
-    this.setPointer(
-      (event.clientX - bounds.left) / Math.max(1, bounds.width),
-      (event.clientY - bounds.top) / Math.max(1, bounds.height),
-    );
+    this.pendingPointerPoint = { x: event.clientX, y: event.clientY };
+    this.scheduleDraw();
   };
 
   handlePointerEnd = (event) => {
     if (event.pointerId !== this.activeTouchPointerId) return;
-    if (this.pointerElement.hasPointerCapture?.(event.pointerId)) {
-      this.pointerElement.releasePointerCapture(event.pointerId);
-    }
     this.activeTouchPointerId = null;
-    this.pendingTouchPoint = null;
-    cancelAnimationFrame(this.touchMoveFrame);
-    this.touchMoveFrame = 0;
     this.hideCapsule();
   };
 
@@ -411,11 +410,12 @@ export class LiquidGlassNavigation {
 
   setPointer(x, y = 0.5) {
     if (!this.supported || this.disposed) return;
-    this.previousCapsuleRect = this.capsuleVisible
-      ? [...this.capsuleRect]
-      : [...HIDDEN_CAPSULE_RECT];
-    this.pointerX = clamp(x, 0, 1);
-    this.pointerY = clamp(y, 0, 1);
+    this.pendingPointerPoint = null;
+    const nextX = clamp(x, 0, 1);
+    const nextY = clamp(y, 0, 1);
+    if (this.capsuleVisible && nextX === this.pointerX && nextY === this.pointerY) return;
+    this.pointerX = nextX;
+    this.pointerY = nextY;
     this.capsuleVisible = true;
     this.updateRects();
     this.resetCapsuleAccumulation();
@@ -428,8 +428,8 @@ export class LiquidGlassNavigation {
       event?.pointerType &&
       event.pointerType !== "mouse"
     ) return;
+    this.pendingPointerPoint = null;
     if (!this.capsuleVisible || this.disposed) return;
-    this.previousCapsuleRect = [...this.capsuleRect];
     this.capsuleVisible = false;
     this.updateRects();
     this.resetCapsuleAccumulation();
@@ -506,6 +506,7 @@ export class LiquidGlassNavigation {
     const width = Math.max(1, Math.round(cssWidth * nextDpr));
     const height = Math.max(1, Math.round(cssHeight * nextDpr));
     const changed = (
+      this.targets.length !== 2 ||
       this.canvas.width !== width ||
       this.canvas.height !== height ||
       this.pixelRatio !== nextDpr
@@ -603,6 +604,8 @@ export class LiquidGlassNavigation {
     }
     gl.bindFramebuffer(gl.FRAMEBUFFER, null);
     this.readTarget = 0;
+    this.lastTraceBounds = null;
+    this.renderedCapsuleRect = null;
     this.resetAccumulation();
   }
 
@@ -635,7 +638,7 @@ export class LiquidGlassNavigation {
     if (!this.canvas.width || !this.canvas.height) return;
     const gl = this.gl;
     const viewport = this.canvas.getBoundingClientRect();
-    const { sceneCanvas, maskCanvas } = this.capture.capture(
+    const { sceneCanvas, maskCanvas, hasText } = this.capture.capture(
       viewport,
       this.pixelRatio,
     );
@@ -643,24 +646,11 @@ export class LiquidGlassNavigation {
 
     try {
       gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, true);
-      gl.bindTexture(gl.TEXTURE_2D, this.sceneTexture);
-      gl.texImage2D(
-        gl.TEXTURE_2D,
-        0,
-        gl.RGBA,
-        gl.RGBA,
-        gl.UNSIGNED_BYTE,
-        sceneCanvas,
-      );
-      gl.bindTexture(gl.TEXTURE_2D, this.maskTexture);
-      gl.texImage2D(
-        gl.TEXTURE_2D,
-        0,
-        gl.RGBA,
-        gl.RGBA,
-        gl.UNSIGNED_BYTE,
-        maskCanvas,
-      );
+      uploadSourceTexture(gl, this.sceneTexture, sceneCanvas, this.sceneTextureSize);
+      if (hasText) {
+        uploadSourceTexture(gl, this.maskTexture, maskCanvas, this.maskTextureSize);
+      }
+      this.hasTextMask = hasText;
     } catch (error) {
       this.options.onError?.(error);
       console.error("[web-liquid-glass] Scene texture upload failed.", error);
@@ -673,11 +663,13 @@ export class LiquidGlassNavigation {
 
   updateNavigationContrast(sceneCanvas, viewport) {
     if (!this.options.autoLabelContrast || !this.readabilityContext) return;
-    const labels = this.navElement.querySelectorAll(this.options.labelSelector);
+    const labels = Array.from(
+      this.navElement.querySelectorAll(this.options.labelSelector),
+      (label) => ({ label, rect: label.getBoundingClientRect() }),
+    );
     const context = this.readabilityContext;
 
-    labels.forEach((label) => {
-      const rect = label.getBoundingClientRect();
+    labels.forEach(({ label, rect }) => {
       const sourceX = Math.max(0, (rect.left - viewport.left) * this.pixelRatio);
       const sourceY = Math.max(0, (rect.top - viewport.top) * this.pixelRatio);
       const sourceWidth = Math.min(
@@ -712,11 +704,12 @@ export class LiquidGlassNavigation {
         );
       }
       luminance /= pixels.length / 4;
-      label.dataset.liquidGlassTone = chooseReadableTextTone(luminance);
-      label.style.setProperty(
-        "--liquid-glass-label-luminance",
-        luminance.toFixed(4),
-      );
+      const tone = chooseReadableTextTone(luminance);
+      const luminanceValue = luminance.toFixed(4);
+      if (label.dataset.liquidGlassTone !== tone) label.dataset.liquidGlassTone = tone;
+      if (label.style.getPropertyValue("--liquid-glass-label-luminance") !== luminanceValue) {
+        label.style.setProperty("--liquid-glass-label-luminance", luminanceValue);
+      }
     });
   }
 
@@ -732,6 +725,7 @@ export class LiquidGlassNavigation {
     gl.activeTexture(gl.TEXTURE1);
     gl.bindTexture(gl.TEXTURE_2D, this.maskTexture);
     gl.uniform1i(uniforms.uTextMask, 1);
+    gl.uniform1i(uniforms.uHasTextMask, this.hasTextMask ? 1 : 0);
     gl.activeTexture(gl.TEXTURE2);
     gl.bindTexture(gl.TEXTURE_2D, this.targets[this.readTarget].texture);
     gl.uniform1i(uniforms.uPrevious, 2);
@@ -739,7 +733,7 @@ export class LiquidGlassNavigation {
     gl.uniform2f(uniforms.uResolution, this.canvas.width, this.canvas.height);
     gl.uniform4fv(uniforms.uNavRect, this.navRect);
     gl.uniform4fv(uniforms.uCapsuleRect, this.capsuleRect);
-    gl.uniform4fv(uniforms.uPreviousCapsuleRect, this.previousCapsuleRect);
+    gl.uniform4fv(uniforms.uPreviousCapsuleRect, this.previousCapsuleRect ?? HIDDEN_CAPSULE_RECT);
     gl.uniform1f(uniforms.uCapsuleVisible, this.capsuleVisible ? 1 : 0);
     gl.uniform1f(uniforms.uCapsuleOnly, this.capsuleOnlyUpdate ? 1 : 0);
     const activeFrame = this.capsuleOnlyUpdate
@@ -766,23 +760,65 @@ export class LiquidGlassNavigation {
     gl.uniform1f(uniforms.uTintMix, material.tintMix);
   }
 
+  scheduleDraw() {
+    if (this.running && !this.disposed && !this.animationFrame) {
+      this.animationFrame = requestAnimationFrame(this.drawFrame);
+    }
+  }
+
   drawFrame = (timestamp = performance.now()) => {
+    if (!this.running || this.disposed || this.targets.length !== 2) {
+      this.animationFrame = 0;
+      return;
+    }
+    if (this.pendingPointerPoint) {
+      const { x, y } = this.pendingPointerPoint;
+      const bounds = this.pointerElement.getBoundingClientRect();
+      this.setPointer(
+        (x - bounds.left) / Math.max(1, bounds.width),
+        (y - bounds.top) / Math.max(1, bounds.height),
+      );
+    }
     this.animationFrame = 0;
-    if (!this.running || this.disposed || this.targets.length !== 2) return;
+    if (
+      !this.capsuleOnlyUpdate &&
+      this.accumulatedFrames > 0 &&
+      this.accumulatedFrames >= this.options.maxAccumulation
+    ) return;
+
     const started = performance.now();
     const gl = this.gl;
     const writeTarget = 1 - this.readTarget;
+    const { width, height } = this.canvas;
+    const currentCapsule = this.capsuleVisible ? this.capsuleRect : null;
+    const affectedCapsule = currentCapsule ?? this.previousCapsuleRect;
+    let traceBounds = null;
 
     gl.disable(gl.BLEND);
-    gl.viewport(0, 0, this.canvas.width, this.canvas.height);
+    gl.viewport(0, 0, width, height);
     gl.bindVertexArray(this.vertexArray);
     gl.bindFramebuffer(gl.FRAMEBUFFER, this.targets[writeTarget].framebuffer);
+    if (this.capsuleOnlyUpdate && affectedCapsule) {
+      traceBounds = capsuleTraceBounds(
+        affectedCapsule,
+        this.previousCapsuleRect ?? affectedCapsule,
+        width,
+        height,
+      );
+      // The older target differs from the latest one only where the last pass wrote.
+      // Bring that region forward before tracing into a smaller rectangle.
+      const lastBounds = this.lastTraceBounds ?? [0, 0, width, height];
+      gl.bindFramebuffer(gl.READ_FRAMEBUFFER, this.targets[this.readTarget].framebuffer);
+      gl.blitFramebuffer(...lastBounds, ...lastBounds, gl.COLOR_BUFFER_BIT, gl.NEAREST);
+      const [left, bottom, right, top] = traceBounds;
+      gl.enable(gl.SCISSOR_TEST);
+      gl.scissor(left, bottom, right - left, top - bottom);
+    }
     this.applyUniforms();
     gl.drawArrays(gl.TRIANGLES, 0, 3);
+    if (traceBounds) gl.disable(gl.SCISSOR_TEST);
 
     gl.bindFramebuffer(gl.FRAMEBUFFER, null);
-    gl.clearColor(0, 0, 0, 0);
-    gl.clear(gl.COLOR_BUFFER_BIT);
     gl.useProgram(this.displayProgram);
     gl.activeTexture(gl.TEXTURE0);
     gl.bindTexture(gl.TEXTURE_2D, this.targets[writeTarget].texture);
@@ -790,6 +826,8 @@ export class LiquidGlassNavigation {
     gl.drawArrays(gl.TRIANGLES, 0, 3);
 
     this.readTarget = writeTarget;
+    this.lastTraceBounds = traceBounds;
+    this.renderedCapsuleRect = currentCapsule;
     if (this.capsuleOnlyUpdate) {
       this.capsuleAccumulatedFrames = Math.min(
         this.options.capsuleMaxAccumulation,
@@ -803,18 +841,18 @@ export class LiquidGlassNavigation {
     }
     this.lastFrameMs = performance.now() - started;
 
-    if (timestamp - this.lastStatsTime > 250) {
-      this.lastStatsTime = timestamp;
-      this.options.onStats?.(this.getStats());
-    }
     const needsMoreFrames = this.capsuleOnlyUpdate
       ? this.capsuleAccumulatedFrames < this.options.capsuleMaxAccumulation
       : this.accumulatedFrames < this.options.maxAccumulation;
     if (needsMoreFrames) {
-      this.animationFrame = requestAnimationFrame(this.drawFrame);
+      this.scheduleDraw();
     } else if (this.capsuleOnlyUpdate) {
       this.capsuleOnlyUpdate = false;
-      this.previousCapsuleRect = [...HIDDEN_CAPSULE_RECT];
+      this.previousCapsuleRect = null;
+    }
+    if (timestamp - this.lastStatsTime > 250) {
+      this.lastStatsTime = timestamp;
+      this.options.onStats?.(this.getStats());
     }
   };
 
@@ -822,18 +860,23 @@ export class LiquidGlassNavigation {
     if (!this.supported || this.disposed) return;
     this.capsuleOnlyUpdate = false;
     this.capsuleAccumulatedFrames = 0;
-    this.previousCapsuleRect = [...HIDDEN_CAPSULE_RECT];
+    this.previousCapsuleRect = null;
     this.accumulatedFrames = 0;
-    if (this.animationFrame) cancelAnimationFrame(this.animationFrame);
-    if (this.running) this.animationFrame = requestAnimationFrame(this.drawFrame);
+    this.scheduleDraw();
   }
 
   resetCapsuleAccumulation() {
     if (!this.supported || this.disposed) return;
+    // Finish the first full pass after a scene change before restoring a subregion.
+    if (this.accumulatedFrames === 0) {
+      this.scheduleDraw();
+      return;
+    }
+    // Several pointer updates can arrive before any of them reaches the framebuffer.
+    this.previousCapsuleRect = this.renderedCapsuleRect;
     this.capsuleOnlyUpdate = true;
     this.capsuleAccumulatedFrames = 0;
-    if (this.animationFrame) cancelAnimationFrame(this.animationFrame);
-    if (this.running) this.animationFrame = requestAnimationFrame(this.drawFrame);
+    this.scheduleDraw();
   }
 
   getStats() {
@@ -860,7 +903,6 @@ export class LiquidGlassNavigation {
     this.detachEvents();
     cancelAnimationFrame(this.animationFrame);
     cancelAnimationFrame(this.captureFrame);
-    cancelAnimationFrame(this.touchMoveFrame);
     clearTimeout(this.captureTimer);
     if (!this.gl) return;
 

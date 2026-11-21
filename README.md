@@ -165,7 +165,7 @@ glass.start();
 | `capsuleMaxAccumulation` | `48`（移动端 `8`） | 胶囊独立累积帧上限 |
 | `capsuleWidthRatio` | `0.2` | 悬停胶囊宽度比例 |
 | `capsuleHeightScale` | `1.2` | 悬停胶囊高度倍率 |
-| `captureBackground` | `#111117` | 场景捕获画布的底色 |
+| `captureBackground` | `#111117` | 场景捕获的底色。可以传入 CSS 颜色或生成颜色、渐变的函数 `(context, viewport) => fillStyle` |
 | `observe` | `true` | 是否自动监听 DOM 和尺寸变化 |
 | `allowCrossOriginImages` | `false` | 是否尝试采样带 `crossorigin="anonymous"` 的跨域图片 |
 | `captureNavigationContent` | `false` | 是否把导航按钮内容画入折射纹理；默认关闭以保持文字清晰 |

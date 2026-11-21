@@ -83,6 +83,7 @@ out vec4 outColor;
 
 uniform sampler2D uScene;
 uniform sampler2D uTextMask;
+uniform bool uHasTextMask;
 uniform sampler2D uPrevious;
 uniform vec2 uResolution;
 uniform vec4 uNavRect;
@@ -172,38 +173,31 @@ vec2 rectNormal(vec2 pixel, vec4 rect) {
 
 ${gaussianBlurSource}
 
-vec2 refractedPosition(
-  vec2 pixel,
-  vec4 rect,
-  float indexOfRefraction,
-  float randomValue
-) {
-  float distanceToEdge = rectDistance(pixel, rect);
-  float depth = max(0.0, -distanceToEdge);
-  float edgeBand = max(5.0, rect.w * uEdgeBandRatio);
-  float u = saturateValue(depth / edgeBand);
-  float smoothInterior = u * u * (3.0 - 2.0 * u);
-  float edgeFactor = 1.0 - smoothInterior;
-  vec2 outlineNormal = rectNormal(pixel, rect);
+struct Refraction {
+  vec3 cameraRay;
+  vec2 surfaceSlope;
+  vec2 reverseOffset;
+  float thickness;
+  float lensCurve;
+};
 
+vec3 surfaceNormalAt(vec2 slope, float randomValue) {
   float roughness = ${glslFloat(REFERENCE_OPTICS.roughness)};
   vec2 roughOffset = vec2(
     cos(randomValue * PI * 2.0),
     sin(randomValue * PI * 2.0)
   ) * roughness;
-  vec3 surfaceNormal = normalize(vec3(
-    outlineNormal * edgeFactor * 1.35 * uEdgeCurvature + roughOffset,
-    1.0
-  ));
-  vec3 cameraRay = normalize(vec3(
-    (uMouse.x - 0.5) * ${glslFloat(REFERENCE_OPTICS.cameraRayScale)},
-    (uMouse.y - 0.5) * ${glslFloat(REFERENCE_OPTICS.cameraRayScale)},
-    -1.0
-  ));
+  return normalize(vec3(slope + roughOffset, 1.0));
+}
 
-  vec3 insideRay = refract(cameraRay, surfaceNormal, 1.0 / indexOfRefraction);
-  float thickness = uOpticalThickness * (${glslFloat(REFERENCE_OPTICS.insideTravelBasePx)} + smoothInterior * rect.w * ${glslFloat(REFERENCE_OPTICS.insideTravelInteriorScale)});
-  float insideTravel = thickness / max(${glslFloat(REFERENCE_OPTICS.minimumRayZ)}, -insideRay.z);
+vec2 refractedPosition(
+  vec2 pixel,
+  Refraction optics,
+  vec3 surfaceNormal,
+  float indexOfRefraction
+) {
+  vec3 insideRay = refract(optics.cameraRay, surfaceNormal, 1.0 / indexOfRefraction);
+  float insideTravel = optics.thickness / max(${glslFloat(REFERENCE_OPTICS.minimumRayZ)}, -insideRay.z);
   vec2 hit = pixel + insideRay.xy * insideTravel;
 
   vec3 exitRay = refract(
@@ -214,53 +208,41 @@ vec2 refractedPosition(
   float exitTravel = (${glslFloat(REFERENCE_OPTICS.exitTravelBasePx)} * uOpticalThickness) / max(${glslFloat(REFERENCE_OPTICS.minimumRayZ)}, -exitRay.z);
   hit += exitRay.xy * exitTravel;
 
-  float lensCurve = 1.0 - sqrt(max(0.0, 1.0 - edgeFactor * edgeFactor));
-  float reversePixels = min(${glslFloat(REFERENCE_OPTICS.reverseMaxPixels)}, edgeBand * uReverseDisplacement);
-  return pixel
-    - outlineNormal * reversePixels * lensCurve
-    + (hit - pixel) * lensCurve * ${glslFloat(REFERENCE_OPTICS.lensMix)};
+  return pixel - optics.reverseOffset
+    + (hit - pixel) * optics.lensCurve * ${glslFloat(REFERENCE_OPTICS.lensMix)};
 }
 
-vec3 tracePath(vec2 pixel, vec4 rect, float seed) {
-  vec2 redPosition = refractedPosition(pixel, rect, ${glslFloat(REFERENCE_OPTICS.refractiveIndices.red)}, seed);
-  vec2 greenPosition = refractedPosition(pixel, rect, ${glslFloat(REFERENCE_OPTICS.refractiveIndices.green)}, seed);
-  vec2 bluePosition = refractedPosition(pixel, rect, ${glslFloat(REFERENCE_OPTICS.refractiveIndices.blue)}, seed);
-
+vec3 sampleTransmission(
+  vec2 pixel,
+  Refraction optics,
+  float seed,
+  float dispersion,
+  float pixelMask
+) {
+  vec3 surfaceNormal = surfaceNormalAt(optics.surfaceSlope, seed);
+  vec2 greenPosition = refractedPosition(pixel, optics, surfaceNormal, ${glslFloat(REFERENCE_OPTICS.refractiveIndices.green)});
   vec3 neutral = sceneSample(greenPosition);
+  if (dispersion == 0.0) return neutral;
+
+  vec2 redPosition = refractedPosition(pixel, optics, surfaceNormal, ${glslFloat(REFERENCE_OPTICS.refractiveIndices.red)});
+  vec2 bluePosition = refractedPosition(pixel, optics, surfaceNormal, ${glslFloat(REFERENCE_OPTICS.refractiveIndices.blue)});
   vec3 dispersed = vec3(
     sceneSample(redPosition).r,
     neutral.g,
     sceneSample(bluePosition).b
   );
 
-  float depth = max(0.0, -rectDistance(pixel, rect));
-  float edgeBand = max(5.0, rect.w * uEdgeBandRatio);
-  float edgeFactor = 1.0 - smoothstep(0.0, edgeBand, depth);
-  vec3 transmitted = mix(neutral, dispersed, edgeFactor * uDispersionStrength);
+  vec3 transmitted = mix(neutral, dispersed, dispersion);
 
   // The mask only protects text very lightly. It never enables strong blur.
-  float textPresence = max(maskSample(greenPosition), maskSample(pixel));
-  transmitted = mix(transmitted, neutral, textPresence * ${glslFloat(REFERENCE_OPTICS.textMaskProtection)});
-
-  vec2 normal = rectNormal(pixel, rect);
-  float topLight = pow(
-    saturateValue(dot(
-      normalize(vec3(normal, 0.72)),
-      normalize(vec3(-0.58, -0.74, 0.62))
-    )),
-    18.0
-  );
-  float fresnel = 0.04 + 0.96 * pow(
-    1.0 - saturateValue(1.0 - edgeFactor * 0.36),
-    5.0
-  );
-  float reflectionEvent = step(seed, fresnel * 0.34);
-  vec3 reflected = vec3(0.52, 0.58, 0.68) * (0.24 + topLight * 0.72);
-  return mix(transmitted, reflected, reflectionEvent);
+  if (uHasTextMask) {
+    float textPresence = max(maskSample(greenPosition), pixelMask);
+    transmitted = mix(transmitted, neutral, textPresence * ${glslFloat(REFERENCE_OPTICS.textMaskProtection)});
+  }
+  return transmitted;
 }
 
-vec4 liquidGlass(vec2 pixel, vec4 rect, int pathCount) {
-  float distanceToEdge = rectDistance(pixel, rect);
+vec4 liquidGlass(vec2 pixel, vec4 rect, float distanceToEdge, int pathCount) {
   float antialiasWidth = max(1.0, fwidth(distanceToEdge));
   float coverage = 1.0 - smoothstep(
     -antialiasWidth,
@@ -272,6 +254,45 @@ vec4 liquidGlass(vec2 pixel, vec4 rect, int pathCount) {
   float depth = max(0.0, -distanceToEdge);
   float edgeBand = max(5.0, rect.w * uEdgeBandRatio);
   float edgeFactor = 1.0 - smoothstep(0.0, edgeBand, depth);
+  vec2 normal = rectNormal(pixel, rect);
+
+  float interior = saturateValue(depth / edgeBand);
+  float smoothInterior = interior * interior * (3.0 - 2.0 * interior);
+  float refractionEdge = 1.0 - smoothInterior;
+  float lensCurve = 1.0 - sqrt(max(0.0, 1.0 - refractionEdge * refractionEdge));
+  float reversePixels = min(${glslFloat(REFERENCE_OPTICS.reverseMaxPixels)}, edgeBand * uReverseDisplacement);
+  Refraction optics = Refraction(
+    normalize(vec3(
+      (uMouse.x - 0.5) * ${glslFloat(REFERENCE_OPTICS.cameraRayScale)},
+      (uMouse.y - 0.5) * ${glslFloat(REFERENCE_OPTICS.cameraRayScale)},
+      -1.0
+    )),
+    normal * refractionEdge * 1.35 * uEdgeCurvature,
+    normal * reversePixels * lensCurve,
+    uOpticalThickness * (${glslFloat(REFERENCE_OPTICS.insideTravelBasePx)} + smoothInterior * rect.w * ${glslFloat(REFERENCE_OPTICS.insideTravelInteriorScale)}),
+    lensCurve
+  );
+
+  float dispersion = edgeFactor * uDispersionStrength;
+  bool bendsLight = lensCurve != 0.0;
+  // In the flat interior every path transmits the same background pixel.
+  // Keep the per-path reflection seeds and reuse the transmission.
+  vec3 directTransmission = bendsLight ? vec3(0.0) : sceneSample(pixel);
+  float pixelMask = bendsLight && dispersion != 0.0 && uHasTextMask
+    ? maskSample(pixel)
+    : 0.0;
+  float topLight = pow(
+    saturateValue(dot(
+      normalize(vec3(normal, 0.72)),
+      normalize(vec3(-0.58, -0.74, 0.62))
+    )),
+    18.0
+  );
+  float fresnel = 0.04 + 0.96 * pow(
+    1.0 - saturateValue(1.0 - edgeFactor * 0.36),
+    5.0
+  );
+  vec3 reflected = vec3(0.52, 0.58, 0.68) * (0.24 + topLight * 0.72);
 
   vec3 traced = vec3(0.0);
   for (int sampleIndex = 0; sampleIndex < PATHS; ++sampleIndex) {
@@ -279,7 +300,10 @@ vec4 liquidGlass(vec2 pixel, vec4 rect, int pathCount) {
     float seed = hash12(
       pixel + vec2(float(sampleIndex) * 17.13, uFrame * 0.754 + 3.7)
     );
-    traced += tracePath(pixel, rect, seed);
+    vec3 transmitted = bendsLight
+      ? sampleTransmission(pixel, optics, seed, dispersion, pixelMask)
+      : directTransmission;
+    traced += mix(transmitted, reflected, step(seed, fresnel * 0.34));
   }
   traced /= float(pathCount);
 
@@ -292,11 +316,17 @@ vec4 liquidGlass(vec2 pixel, vec4 rect, int pathCount) {
 
   // Following the refracted anchor before returning to the original pixel is
   // what removes the visible seam between refraction and frosting.
-  vec2 refractedAnchor = refractedPosition(pixel, rect, ${glslFloat(REFERENCE_OPTICS.refractiveIndices.green)}, 0.37);
-  vec2 blurAnchor = mix(refractedAnchor, pixel, blurWeight);
-  vec3 frosted = gaussianBlur(blurAnchor, uBlurSpacing);
   float frostMix = blurWeight * uFrostedStrength * uFrostedAttenuation;
-  vec3 layered = mix(traced, frosted, frostMix);
+  vec3 layered = traced;
+  if (frostMix != 0.0) {
+    vec2 blurAnchor = pixel;
+    if (bendsLight && blurWeight != 1.0) {
+      vec3 surfaceNormal = surfaceNormalAt(optics.surfaceSlope, 0.37);
+      vec2 refractedAnchor = refractedPosition(pixel, optics, surfaceNormal, ${glslFloat(REFERENCE_OPTICS.refractiveIndices.green)});
+      blurAnchor = mix(refractedAnchor, pixel, blurWeight);
+    }
+    layered = mix(traced, gaussianBlur(blurAnchor, uBlurSpacing), frostMix);
+  }
 
   vec2 localUv = (pixel - rect.xy) / rect.zw;
   layered = mix(layered, uTintColor, uTintMix);
@@ -315,42 +345,46 @@ void main() {
     (1.0 - vUv.y) * uResolution.y
   );
 
-  float navDistance = rectDistance(topPixel, uNavRect);
-  float capsuleDistance = rectDistance(topPixel, uCapsuleRect);
-  float previousCapsuleDistance = rectDistance(topPixel, uPreviousCapsuleRect);
-  bool insideCapsule = uCapsuleVisible > 0.5 && capsuleDistance <= 1.5;
-  bool insidePreviousCapsule = uCapsuleOnly > 0.5 && previousCapsuleDistance <= 1.5;
-  bool insideNav = navDistance <= 1.5;
-
-  vec4 previous = texture(uPrevious, vUv);
-  if (uCapsuleOnly > 0.5 && !insideCapsule && !insidePreviousCapsule) {
-    outColor = previous;
-    return;
+  float capsuleDistance = uCapsuleVisible > 0.5
+    ? rectDistance(topPixel, uCapsuleRect)
+    : 2.0;
+  bool insideCapsule = capsuleDistance <= 1.5;
+  if (uCapsuleOnly > 0.5 && !insideCapsule) {
+    bool insidePreviousCapsule = rectDistance(topPixel, uPreviousCapsuleRect) <= 1.5;
+    if (!insidePreviousCapsule) {
+      outColor = texture(uPrevious, vUv);
+      return;
+    }
   }
   if (
     uCapsuleOnly < 0.5 &&
     insideCapsule &&
     uFrame >= CAPSULE_MAX_ACCUMULATION
   ) {
-    outColor = previous;
+    outColor = texture(uPrevious, vUv);
     return;
   }
 
   vec4 current = vec4(0.0);
   if (insideCapsule) {
-    current = liquidGlass(topPixel, uCapsuleRect, CAPSULE_PATHS);
-  } else if (insideNav) {
-    current = liquidGlass(topPixel, uNavRect, PATHS);
+    current = liquidGlass(topPixel, uCapsuleRect, capsuleDistance, CAPSULE_PATHS);
+  } else {
+    float navDistance = rectDistance(topPixel, uNavRect);
+    if (navDistance <= 1.5) {
+      current = liquidGlass(topPixel, uNavRect, navDistance, PATHS);
+    }
+  }
+  if (uReset > 0.5) {
+    outColor = current;
+    return;
   }
 
   float accumulationLimit = uCapsuleOnly > 0.5
     ? CAPSULE_MAX_ACCUMULATION - 1.0
     : ${glslFloat(REFERENCE_RENDERING.maxAccumulation - 1)};
   float accumulation = min(uFrame, accumulationLimit);
-  float historyWeight = uReset > 0.5
-    ? 0.0
-    : accumulation / (accumulation + 1.0);
-  outColor = mix(current, previous, historyWeight);
+  float historyWeight = accumulation / (accumulation + 1.0);
+  outColor = mix(current, texture(uPrevious, vUv), historyWeight);
 }
 `;
 }

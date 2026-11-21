@@ -26,10 +26,7 @@ test("reference optical constants are emitted as GLSL floats", () => {
 
 test("component uses the approved height-based optical geometry", () => {
   const source = createTraceFragmentShader();
-  assert.equal(
-    (source.match(/rect\.w \* uEdgeBandRatio/g) || []).length,
-    3,
-  );
+  assert.match(source, /float edgeBand = max\(5\.0, rect\.w \* uEdgeBandRatio\);/);
   assert.match(source, /smoothInterior \* rect\.w \* 0\.28/);
   assert.match(source, /rect\.w \* uRefractionVisibleRatio/);
   assert.doesNotMatch(source, /rect\.z \* uEdgeBandRatio/);

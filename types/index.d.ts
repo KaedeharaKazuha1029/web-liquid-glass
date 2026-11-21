@@ -92,7 +92,7 @@ export type LiquidGlassOptions = {
   maxAccumulation?: number;
   capsuleWidthRatio?: number;
   capsuleHeightScale?: number;
-  captureBackground?: string;
+  captureBackground?: string | ((context: CanvasRenderingContext2D, viewport: DOMRect) => string | CanvasGradient);
   observe?: boolean;
   allowCrossOriginImages?: boolean;
   captureNavigationContent?: boolean;

@@ -59,6 +59,8 @@ export class DomSceneCapture {
     this.maskCanvas = document.createElement("canvas");
     this.sceneContext = this.sceneCanvas.getContext("2d", { alpha: false });
     this.maskContext = this.maskCanvas.getContext("2d", { alpha: false });
+    this.textRange = document.createRange();
+    this.hasText = false;
 
     if (!this.sceneContext || !this.maskContext) {
       throw new Error("Canvas 2D is required to capture the DOM scene.");
@@ -85,16 +87,20 @@ export class DomSceneCapture {
     scene.setTransform(pixelRatio, 0, 0, pixelRatio, 0, 0);
     mask.setTransform(pixelRatio, 0, 0, pixelRatio, 0, 0);
     scene.clearRect(0, 0, width, height);
-    mask.clearRect(0, 0, width, height);
-    scene.fillStyle = this.background;
+    if (this.hasText) {
+      mask.clearRect(0, 0, this.maskCanvas.width / pixelRatio, this.maskCanvas.height / pixelRatio);
+    }
+    this.hasText = false;
+    scene.fillStyle = typeof this.background === "function"
+      ? this.background(scene, viewport)
+      : this.background;
     scene.fillRect(0, 0, width, height);
-    mask.fillStyle = "#000";
-    mask.fillRect(0, 0, width, height);
 
     this.paintTree(this.sceneRoot, viewport);
     return {
       sceneCanvas: this.sceneCanvas,
       maskCanvas: this.maskCanvas,
+      hasText: this.hasText,
     };
   }
 
@@ -199,37 +205,40 @@ export class DomSceneCapture {
     context.restore();
   }
 
-  paintTextNode(node, viewport) {
+  paintTextNode(node, viewport, style) {
     const text = node.nodeValue || "";
-    if (!text.trim() || !node.parentElement) return;
-    const style = getComputedStyle(node.parentElement);
-    if (!isVisible(style)) return;
+    if (!text.trim()) return;
 
-    const wholeRange = document.createRange();
-    wholeRange.selectNodeContents(node);
-    const wholeRect = wholeRange.getBoundingClientRect();
-    wholeRange.detach();
+    const range = this.textRange;
+    range.selectNodeContents(node);
+    const wholeRect = range.getBoundingClientRect();
     if (!wholeRect.width || !wholeRect.height || !intersects(wholeRect, viewport)) {
       return;
     }
 
     const lines = [];
-    const characterRange = document.createRange();
-    for (let index = 0; index < text.length; index += 1) {
-      characterRange.setStart(node, index);
-      characterRange.setEnd(node, index + 1);
-      const rect = characterRange.getBoundingClientRect();
-      if (!rect.width && !rect.height) continue;
-      let line = lines.find((candidate) => Math.abs(candidate.top - rect.top) < 2);
-      if (!line) {
-        line = { top: rect.top, bottom: rect.bottom, left: rect.left, text: "" };
-        lines.push(line);
+    // A single fragment with no collapsible whitespace can be painted as-is.
+    // Wrapped or otherwise fragmented text still uses the browser's character positions.
+    if (text === text.trim() && !/[^\S ]| {2}/u.test(text) && range.getClientRects().length === 1) {
+      lines.push({ top: wholeRect.top, bottom: wholeRect.bottom, left: wholeRect.left, text });
+    } else {
+      for (let index = 0; index < text.length; index += 1) {
+        range.setStart(node, index);
+        range.setEnd(node, index + 1);
+        const rect = range.getBoundingClientRect();
+        if (!rect.width && !rect.height) continue;
+        let line = lines.find((candidate) => Math.abs(candidate.top - rect.top) < 2);
+        if (!line) {
+          line = { top: rect.top, bottom: rect.bottom, left: rect.left, text: "" };
+          lines.push(line);
+        }
+        line.left = Math.min(line.left, rect.left);
+        line.bottom = Math.max(line.bottom, rect.bottom);
+        line.text += text[index];
       }
-      line.left = Math.min(line.left, rect.left);
-      line.bottom = Math.max(line.bottom, rect.bottom);
-      line.text += text[index];
     }
-    characterRange.detach();
+    if (!lines.length) return;
+    this.hasText = true;
 
     const scene = this.sceneContext;
     const mask = this.maskContext;
@@ -261,10 +270,10 @@ export class DomSceneCapture {
     });
   }
 
-  paintTree(node, viewport) {
+  paintTree(node, viewport, parentStyle) {
     if (node === this.glassCanvas) return;
     if (node.nodeType === Node.TEXT_NODE) {
-      this.paintTextNode(node, viewport);
+      this.paintTextNode(node, viewport, parentStyle);
       return;
     }
     if (!(node instanceof Element)) return;
@@ -272,10 +281,10 @@ export class DomSceneCapture {
     if (node.matches("[data-liquid-glass-canvas]")) return;
     if (node.matches("[data-liquid-glass-ignore]")) return;
 
-    const style = getComputedStyle(node);
-    if (!isVisible(style)) return;
     const rect = node.getBoundingClientRect();
     if (!intersects(rect, viewport)) return;
+    const style = getComputedStyle(node);
+    if (!isVisible(style)) return;
 
     const scene = this.sceneContext;
     const mask = this.maskContext;
@@ -293,7 +302,7 @@ export class DomSceneCapture {
     } else if (node instanceof HTMLCanvasElement) {
       this.paintCanvas(node, rect, viewport, style);
     } else {
-      node.childNodes.forEach((child) => this.paintTree(child, viewport));
+      node.childNodes.forEach((child) => this.paintTree(child, viewport, style));
     }
     scene.restore();
     mask.restore();
