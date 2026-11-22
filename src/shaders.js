@@ -66,6 +66,7 @@ export function createTraceFragmentShader(
   blurSampleCount = 9,
   capsulePathsPerPixel = pathsPerPixel,
   capsuleMaxAccumulation = REFERENCE_RENDERING.maxAccumulation,
+  mobileProfile = false,
 ) {
   const paths = Math.max(1, Math.min(12, Math.round(pathsPerPixel)));
   const capsulePaths = Math.max(
@@ -83,7 +84,7 @@ out vec4 outColor;
 uniform sampler2D uScene;
 uniform sampler2D uTextMask;
 uniform bool uHasTextMask;
-uniform sampler2D uPrevious;
+uniform highp sampler2D uPrevious;
 uniform vec2 uResolution;
 uniform vec2 uSceneWindow;
 uniform vec4 uNavRect;
@@ -115,6 +116,7 @@ const float PI = 3.141592653589793;
 const int PATHS = ${paths};
 const int CAPSULE_PATHS = ${capsulePaths};
 const float CAPSULE_MAX_ACCUMULATION = ${glslFloat(capsuleFrames)};
+#define MOBILE_SAMPLING ${mobileProfile ? 1 : 0}
 
 float saturateValue(float value) {
   return clamp(value, 0.0, 1.0);
@@ -341,6 +343,25 @@ vec4 liquidGlass(vec2 pixel, vec4 rect, float distanceToEdge, int pathCount, vec
   float highlight = (diagonalA + diagonalB) * edgeFactor * uHighlightStrength;
   for (int stepIndex = 0; stepIndex < 2; ++stepIndex) {
     float frame = uFrame + float(stepIndex);
+#if MOBILE_SAMPLING
+    // Integrate the rare reflection directly so the first scrolling frame
+    // already contains its contribution. Only transmission varies by angle.
+    float reflectWeight = fresnel * 0.34;
+    vec3 traced = directTransmission;
+    if (bendsLight) {
+      traced = vec3(0.0);
+      float phase = fract(0.5 + frame * 0.61803398875);
+      for (int sampleIndex = 0; sampleIndex < PATHS; ++sampleIndex) {
+        if (sampleIndex >= pathCount) break;
+        float stratum = (float(sampleIndex) + phase) / float(pathCount);
+        // The original reflection test reserves seeds [0, reflectWeight].
+        float seed = mix(reflectWeight, 1.0, stratum);
+        traced += sampleTransmission(pixel, optics, seed, dispersion, pixelMask);
+      }
+      traced /= float(pathCount);
+    }
+    traced = mix(traced, reflected, reflectWeight);
+#else
     vec3 traced = vec3(0.0);
     for (int sampleIndex = 0; sampleIndex < PATHS; ++sampleIndex) {
       if (sampleIndex >= pathCount) break;
@@ -353,6 +374,7 @@ vec4 liquidGlass(vec2 pixel, vec4 rect, float distanceToEdge, int pathCount, vec
       traced += mix(transmitted, reflected, step(seed, fresnel * 0.34));
     }
     traced /= float(pathCount);
+#endif
     vec3 layered = mix(traced, frosted, frostMix);
     layered = mix(layered, uTintColor, uTintMix);
     layered += frostTint;
@@ -407,7 +429,7 @@ export const displayFragmentShaderSource = `#version 300 es
 precision highp float;
 in vec2 vUv;
 out vec4 outColor;
-uniform sampler2D uTexture;
+uniform highp sampler2D uTexture;
 
 vec3 linearToSrgb(vec3 color) {
   return mix(

@@ -1,0 +1,56 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>移动玻璃首帧噪点检查</title>
+<link rel="stylesheet" href="../src/liquid-glass.css">
+<style>
+  #scene { position: fixed; inset: 0; background: #eee; }
+  #nav { position: fixed; left: 8px; top: 24px; width: min(320px, 90vw); height: 58px; }
+  output { position: relative; display: block; margin: 110px 8px 0; }
+</style>
+<div id="scene"></div>
+<nav id="nav" aria-label="测试导航"></nav>
+<output>正在读取移动档首帧。</output>
+<script type="module">
+  import { liquidGlass } from "../src/index.js";
+
+  const output = document.querySelector("output");
+  const byte = new URLSearchParams(location.search).get("format") === "rgba8";
+  const glass = liquidGlass("#nav", {
+    sceneRoot: "#scene", autoStart: false, observe: false, autoLabelContrast: false,
+    mobilePerformance: byte ? { preferFloatTargets: false } : true,
+    onError(error) {
+      output.dataset.result = "error";
+      output.textContent = error.message;
+    },
+  });
+  if (glass.isSupported() && glass.getStats().performanceProfile === "mobile") {
+    // Read in the same animation callback that presents the first sample.
+    const draw = glass.drawFrame;
+    glass.drawFrame = (time) => {
+      draw(time);
+      const { gl, canvas, navRect: [x, y, w, h] } = glass;
+      const width = Math.floor(w / 2);
+      const height = Math.max(1, Math.floor(h * 0.08));
+      const pixels = new Uint8Array(width * height * 4);
+      gl.readPixels(Math.floor(x + w / 4), canvas.height - Math.floor(y + h * 0.54) - height,
+        width, height, gl.RGBA, gl.UNSIGNED_BYTE, pixels);
+      const green = pixels.filter((_, i) => i % 4 === 1).sort();
+      const median = green[Math.floor(green.length / 2)];
+      const outliers = green.filter((v) => Math.abs(v - median) > 8).length;
+      const stats = glass.getStats();
+      const passed = stats.accumulatedFrames === 1 && median > 180 && median < 245 &&
+        outliers === 0 && pixels.every((v, i) => i % 4 !== 3 || v === 255) && gl.getError() === gl.NO_ERROR;
+      output.dataset.result = passed ? "pass" : "fail";
+      output.textContent = `${passed ? "通过" : "失败"} · ${stats.targetPrecision} · ${green.length} 个平坦区像素中有 ${outliers} 个偏离中位数超过 8 级。`;
+      glass.dispose();
+    };
+    glass.start();
+  } else if (glass.isSupported()) {
+    output.dataset.result = "desktop";
+    output.textContent = "请使用手机或浏览器的移动设备模式运行此项检查。";
+    glass.dispose();
+  }
+</script>
+</html>

@@ -123,6 +123,7 @@ export class DomSceneCapture {
     this.allowCrossOriginImages = allowCrossOriginImages;
     this.ignoredElements = new Set(ignoredElements);
     this.readForContrast = readForContrast;
+    this.lastScrollY = null;
     this.surface = createSurface(0, readForContrast);
     this.surfaces = [this.surface];
     this.textRange = document.createRange();
@@ -132,10 +133,10 @@ export class DomSceneCapture {
   resize(cssWidth, cssHeight, pixelRatio, maxTextureSize = Infinity) {
     this.width = Math.max(1, Math.round(cssWidth * pixelRatio));
     this.height = Math.max(1, Math.round(cssHeight * pixelRatio));
-    // At most two extra nav heights on each side and 1 MiB of extra RGBA
-    // pixels per bitmap, even with a wide desktop canvas.
+    // At most two extra view heights in total and 1 MiB of additional RGBA
+    // pixels per bitmap, including when the padding favors one direction.
     this.paddingLimit = Math.max(0, Math.min(
-      this.height * 2,
+      this.height,
       Math.floor(262144 / (2 * this.width)),
       Math.floor((maxTextureSize - this.height) / 2),
     ));
@@ -155,6 +156,9 @@ export class DomSceneCapture {
 
   capture(viewport, pixelRatio, scrollOnly = false, allowRaster = true) {
     if (!scrollOnly) this.invalidate();
+    const scrollY = window.scrollY ?? 0;
+    const direction = scrollOnly ? Math.sign(scrollY - (this.lastScrollY ?? scrollY)) : 0;
+    this.lastScrollY = scrollY;
     const paints = [];
     this.collect(this.sceneRoot, viewport, 1, paints);
 
@@ -186,8 +190,10 @@ export class DomSceneCapture {
       this.surface = this.surfaces[index] ??= createSurface(index, this.readForContrast);
     }
 
-    const padding = cacheable ? this.paddingLimit : 0;
-    const height = this.height + 2 * padding;
+    const margin = cacheable ? this.paddingLimit : 0;
+    // Bias the existing space toward the arriving content during document scroll.
+    const padding = margin - direction * Math.floor(margin / 2);
+    const height = this.height + 2 * margin;
     const { sceneCanvas, maskCanvas, scene, mask } = this.surface;
     if (sceneCanvas.width !== this.width || sceneCanvas.height !== height) {
       sceneCanvas.width = this.width;
@@ -205,7 +211,7 @@ export class DomSceneCapture {
     scene.fillStyle = typeof this.background === "function"
       ? this.background(scene, viewport)
       : this.background;
-    scene.fillRect(0, -padCss, viewport.width, viewport.height + 2 * padCss);
+    scene.fillRect(0, -padCss, viewport.width, viewport.height + 2 * margin / pixelRatio);
     if (hasText) {
       mask.save();
       mask.setTransform(pixelRatio, 0, 0, pixelRatio, 0, padding);

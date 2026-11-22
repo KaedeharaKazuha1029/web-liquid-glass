@@ -7,21 +7,9 @@ const glassCanvas = document.querySelector("#liquidGlassNavCanvas");
 const navItems = [...document.querySelectorAll(".nav-btn")];
 const sections = [...document.querySelectorAll("[data-section]")];
 
-function captureBackground(context, { width, height }) {
-  const gradient = context.createRadialGradient(
-    width * 0.28, height * 0.2, 0,
-    width * 0.5, height * 0.5, width,
-  );
-  gradient.addColorStop(0, "#1b1428");
-  gradient.addColorStop(0.45, "#14121a");
-  gradient.addColorStop(1, "#101010");
-  return gradient;
-}
-
 const glass = liquidGlass(nav, {
   canvas: glassCanvas,
-  sceneRoot: ".page.active",
-  captureBackground,
+  sceneRoot: "#sceneRoot",
   onReady() {
     glassCanvas.dataset.renderer = "WebGL2 analytic path tracing";
     status.classList.add("is-ready");

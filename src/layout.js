@@ -91,7 +91,7 @@ export const DEFAULT_MOBILE_PERFORMANCE = Object.freeze({
   maxAccumulation: 24,
   blurSampleCount: 5,
   captureMinIntervalMs: 50,
-  preferFloatTargets: false,
+  preferFloatTargets: true,
   capsuleOnTouch: true,
   capsulePathsPerPixel: 1,
   capsuleMaxAccumulation: 8,

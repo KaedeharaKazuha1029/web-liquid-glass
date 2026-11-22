@@ -83,7 +83,7 @@ test("mobile UA activates only the workload profile", () => {
   assert.equal(resolved.maxAccumulation, 24);
   assert.equal(resolved.blurSampleCount, 5);
   assert.equal(resolved.captureMinIntervalMs, 50);
-  assert.equal(resolved.preferFloatTargets, false);
+  assert.equal(resolved.preferFloatTargets, true);
   assert.equal(resolved.capsuleOnTouch, true);
   assert.equal(resolved.capsulePathsPerPixel, 1);
   assert.equal(resolved.capsuleMaxAccumulation, 8);
@@ -114,10 +114,11 @@ test("mobile profile can be disabled or selectively tuned", () => {
   assert.equal(disabled.pathsPerPixel, 4);
 
   const tuned = resolvePerformanceOptions({
-    mobilePerformance: { maxDpr: 0.8, pathsPerPixel: 1 },
+    mobilePerformance: { maxDpr: 0.8, pathsPerPixel: 1, preferFloatTargets: false },
   }, navigatorLike);
   assert.equal(tuned.maxDpr, 0.8);
   assert.equal(tuned.pathsPerPixel, 1);
+  assert.equal(tuned.preferFloatTargets, false);
   assert.equal(tuned.maxAccumulation, DEFAULT_MOBILE_PERFORMANCE.maxAccumulation);
 });
 

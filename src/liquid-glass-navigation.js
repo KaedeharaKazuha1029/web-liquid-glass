@@ -200,6 +200,7 @@ export class LiquidGlassNavigation {
     this.pendingPointerPoint = null;
     this.sources = [];
     this.hasTextMask = false;
+    this.lastContrastSamples = null;
     this.readabilityCanvas = document.createElement("canvas");
     this.readabilityCanvas.width = 7;
     this.readabilityCanvas.height = 3;
@@ -249,6 +250,7 @@ export class LiquidGlassNavigation {
         this.options.blurSampleCount,
         this.options.capsulePathsPerPixel,
         this.options.capsuleMaxAccumulation,
+        this.options.mobileProfile,
       ),
     );
     this.displayProgram = createProgram(
@@ -275,11 +277,9 @@ export class LiquidGlassNavigation {
 
     this.source = createSourcePair(gl);
     this.sources.push(this.source);
-    const supportsFloatTargets = Boolean(
-      gl.getExtension("EXT_color_buffer_float") &&
-      gl.getExtension("OES_texture_float_linear"),
+    const useFloatTargets = this.options.preferFloatTargets && (
+      gl.getExtension("EXT_color_buffer_float") || gl.getExtension("EXT_color_buffer_half_float")
     );
-    const useFloatTargets = this.options.preferFloatTargets && supportsFloatTargets;
     this.targetFormat = useFloatTargets ? gl.RGBA16F : gl.RGBA8;
     this.targetType = useFloatTargets ? gl.HALF_FLOAT : gl.UNSIGNED_BYTE;
     this.canvas.dataset.targetPrecision = useFloatTargets ? "rgba16f" : "rgba8";
@@ -502,6 +502,7 @@ export class LiquidGlassNavigation {
         this.options.blurSampleCount,
         this.options.capsulePathsPerPixel,
         this.options.capsuleMaxAccumulation,
+        this.options.mobileProfile,
       ),
     );
     const previousProgram = this.traceProgram;
@@ -533,6 +534,7 @@ export class LiquidGlassNavigation {
     if (changed) {
       this.canvas.width = width;
       this.canvas.height = height;
+      this.lastContrastSamples = null;
       this.capture.resize(cssWidth, cssHeight, this.pixelRatio, this.maxTextureSize);
       if (this.sources.length > 1) {
         const spare = this.sources.pop();
@@ -618,13 +620,24 @@ export class LiquidGlassNavigation {
     });
     this.targets = [];
 
+    const createPair = () => {
+      const first = this.createTarget(width, height);
+      try {
+        return [first, this.createTarget(width, height)];
+      } catch (error) {
+        gl.deleteTexture(first.texture);
+        gl.deleteFramebuffer(first.framebuffer);
+        throw error;
+      }
+    };
     try {
-      this.targets = [this.createTarget(width, height), this.createTarget(width, height)];
+      this.targets = createPair();
     } catch (error) {
       if (this.targetFormat === gl.RGBA8) throw error;
       this.targetFormat = gl.RGBA8;
       this.targetType = gl.UNSIGNED_BYTE;
-      this.targets = [this.createTarget(width, height), this.createTarget(width, height)];
+      this.targets = createPair();
+      this.canvas.dataset.targetPrecision = "rgba8";
     }
     gl.bindFramebuffer(gl.FRAMEBUFFER, null);
     this.readTarget = 0;
@@ -673,7 +686,7 @@ export class LiquidGlassNavigation {
     const { index, sceneCanvas, maskCanvas } = shot.surface;
     const source = this.sources[index] ??= createSourcePair(this.gl);
     if (!shot.upload && source === this.source && this.sourceTop === shot.sourceTop) {
-      this.updateNavigationContrast(sceneCanvas, viewport);
+      this.updateNavigationContrast(sceneCanvas, viewport, true);
       return true;
     }
 
@@ -701,9 +714,11 @@ export class LiquidGlassNavigation {
     return true;
   }
 
-  updateNavigationContrast(sceneCanvas, viewport) {
+  updateNavigationContrast(sceneCanvas, viewport, sameCrop = false) {
+    const previous = sameCrop ? this.lastContrastSamples : null;
+    this.lastContrastSamples = null;
     if (!this.options.autoLabelContrast || !this.readabilityContext) return;
-    const samples = [];
+    let samples = [];
     for (const label of this.navElement.querySelectorAll(this.options.labelSelector)) {
       const rect = label.getBoundingClientRect();
       const x = Math.max(0, (rect.left - viewport.left) * this.pixelRatio);
@@ -714,28 +729,39 @@ export class LiquidGlassNavigation {
     }
     if (!samples.length) return;
 
-    const context = this.readabilityContext;
-    const height = samples.length * 3;
-    if (this.readabilityCanvas.height !== height) this.readabilityCanvas.height = height;
-    context.clearRect(0, 0, 7, height);
-    samples.forEach(({ x, y, w, h }, i) => {
-      context.drawImage(sceneCanvas, x, y, w, h, 0, i * 3, 7, 3);
-    });
-    const pixels = context.getImageData(0, 0, 7, height).data;
-    samples.forEach(({ label }, i) => {
-      let luminance = 0;
-      const end = (i + 1) * 21 * 4;
-      for (let j = i * 21 * 4; j < end; j += 4) {
-        luminance += relativeLuminance(pixels[j], pixels[j + 1], pixels[j + 2]);
-      }
-      luminance /= 21;
-      const tone = chooseReadableTextTone(luminance);
-      const luminanceValue = luminance.toFixed(4);
+    // Labels can move independently of an unchanged backdrop.
+    if (previous?.length === samples.length && samples.every(({ label, x, y, w, h }, i) => {
+      const old = previous[i];
+      return old.label === label && old.x === x && old.y === y && old.w === w && old.h === h;
+    })) {
+      samples = previous;
+    } else {
+      const context = this.readabilityContext;
+      const height = samples.length * 3;
+      if (this.readabilityCanvas.height !== height) this.readabilityCanvas.height = height;
+      context.clearRect(0, 0, 7, height);
+      samples.forEach(({ x, y, w, h }, i) => {
+        context.drawImage(sceneCanvas, x, y, w, h, 0, i * 3, 7, 3);
+      });
+      const pixels = context.getImageData(0, 0, 7, height).data;
+      samples.forEach((sample, i) => {
+        let luminance = 0;
+        const end = (i + 1) * 21 * 4;
+        for (let j = i * 21 * 4; j < end; j += 4) {
+          luminance += relativeLuminance(pixels[j], pixels[j + 1], pixels[j + 2]);
+        }
+        luminance /= 21;
+        sample.tone = chooseReadableTextTone(luminance);
+        sample.luminanceValue = luminance.toFixed(4);
+      });
+    }
+    this.lastContrastSamples = samples;
+    for (const { label, tone, luminanceValue } of samples) {
       if (label.dataset.liquidGlassTone !== tone) label.dataset.liquidGlassTone = tone;
       if (label.style.getPropertyValue("--liquid-glass-label-luminance") !== luminanceValue) {
         label.style.setProperty("--liquid-glass-label-luminance", luminanceValue);
       }
-    });
+    }
   }
 
   applyUniforms(frameCount) {
@@ -834,12 +860,16 @@ export class LiquidGlassNavigation {
         width,
         height,
       );
-      // The older target differs from the latest one only where the last pass wrote.
-      // Bring that region forward before tracing into a smaller rectangle.
-      const lastBounds = this.lastTraceBounds ?? [0, 0, width, height];
-      gl.bindFramebuffer(gl.READ_FRAMEBUFFER, this.targets[this.readTarget].framebuffer);
-      gl.blitFramebuffer(...lastBounds, ...lastBounds, gl.COLOR_BUFFER_BIT, gl.NEAREST);
       const [left, bottom, right, top] = traceBounds;
+      const lastBounds = this.lastTraceBounds ?? [0, 0, width, height];
+      // The targets can differ only within lastBounds. The trace overwrites its entire scissor.
+      if (
+        lastBounds[0] < left || lastBounds[1] < bottom ||
+        lastBounds[2] > right || lastBounds[3] > top
+      ) {
+        gl.bindFramebuffer(gl.READ_FRAMEBUFFER, this.targets[this.readTarget].framebuffer);
+        gl.blitFramebuffer(...lastBounds, ...lastBounds, gl.COLOR_BUFFER_BIT, gl.NEAREST);
+      }
       gl.enable(gl.SCISSOR_TEST);
       gl.scissor(left, bottom, right - left, top - bottom);
     }
@@ -939,6 +969,7 @@ export class LiquidGlassNavigation {
     this.detachEvents();
     cancelAnimationFrame(this.animationFrame);
     clearTimeout(this.captureTimer);
+    this.lastContrastSamples = null;
     this.capture?.dispose();
     if (!this.gl) return;
 
