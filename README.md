@@ -1,6 +1,6 @@
 # Web Liquid Glass
 
-Copyright (C) 2026 Zhuang Zichun (庄仔淳). The component source is licensed under GNU AGPL v3 or later.
+Copyright (C) 2026 Zhuang. The component source is licensed under GNU AGPL v3 or later.
 
 一个零运行时依赖、可复用的网页液态玻璃导航组件。组件捕获玻璃后方的真实网页内容，再通过 **WebGL2 + GLSL ES 3.00** 计算两次折射、RGB 色散、菲涅耳反射、轻高斯雾化与时间累积。
 

@@ -237,7 +237,7 @@ build.cmd
 
 **GNU AGPL-3.0-or-later**，与上游一致。完整许可见 `LICENSE`。
 
-上游版权：Copyright (C) 2026 Zhuang Zichun（庄仔淳）
+上游版权：Copyright (C) 2026 Zhuang
 上游项目：https://github.com/KaedeharaKazuha1029/web-liquid-glass
 
 ⚠️ AGPL 的关键义务：**把本程序作为网络服务提供给他人时，必须向使用者提供完整源码。**
