@@ -249,7 +249,7 @@ LiquidGlassWin/
 
 本移植基于 **GNU AGPL-3.0-or-later** 许可，与上游一致。完整许可见 `LICENSE`。
 
-上游版权：Copyright (C) 2026 Zhuang Zichun（庄仔淳）。
+上游版权：Copyright (C) 2026 Zhuang。
 上游项目：https://github.com/KaedeharaKazuha1029/web-liquid-glass
 
 再次提醒 AGPL 的关键义务：**如果你把它作为网络服务提供给他人，必须向使用者提供完整源码。**

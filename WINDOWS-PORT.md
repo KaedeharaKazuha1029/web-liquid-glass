@@ -68,5 +68,5 @@ liquidglass.exe --config-check                  :: 核对实际生效的配置
 ## 许可
 
 **GNU AGPL-3.0-or-later**，与上游一致。
-上游版权：Copyright (C) 2026 Zhuang Zichun（庄仔淳）。
+上游版权：Copyright (C) 2026 Zhuang。
 完整许可见 [`LICENSE`](./LICENSE) 与 [`windows-port/NOTICE`](./windows-port/NOTICE)。
